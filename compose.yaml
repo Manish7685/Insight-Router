@@ -1,0 +1,86 @@
+# Local stack (design §2): web UI, gateway and the two MCP servers. The released SQL and RAG services
+# run on the host for now. The UI (8081) and the gateway (8080) are published, on loopback only.
+x-service: &service
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+x-health: &health
+  interval: 10s
+  timeout: 5s
+  retries: 6
+
+services:
+  gateway:
+    <<: *service
+    build:
+      context: .
+      dockerfile: docker/python.Dockerfile
+      args: {PACKAGE: copilot-gateway, MODULE: copilot_gateway}
+    # Without the secrets, the key and a built warehouse the gateway answers only /v1/health.
+    environment:
+      PORT: "8080"
+      COP_JWT_SECRET: ${COP_JWT_SECRET:-}
+      COP_DEMO_PASSWORD: ${COP_DEMO_PASSWORD:-}
+      COP_GEMINI_API_KEY: ${COP_GEMINI_API_KEY:-}
+      COP_INTERNAL_TOKEN: ${COP_INTERNAL_TOKEN}
+      COP_DB: /data/olist.duckdb
+      COP_VAR: /var/lib/copilot
+      COP_S3_THRESHOLD_FILE: /questions/s3_threshold.json
+      MCP_SQL_URL: http://mcp-sql:8101/mcp
+      MCP_DOCS_URL: http://mcp-docs:8102/mcp
+    volumes:
+      - ./data:/data:ro
+      - ./eval/questions:/questions:ro
+      - copilot-var:/var/lib/copilot
+    ports: ["127.0.0.1:8080:8080"]
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://127.0.0.1:8080/v1/health', timeout=4)"]
+
+  mcp-sql:
+    <<: *service
+    build:
+      context: .
+      dockerfile: docker/python.Dockerfile
+      args: {PACKAGE: copilot-mcp-sql, MODULE: copilot_mcp_sql}
+    environment:
+      PORT: "8101"
+      MCP_ALLOWED_HOSTS: "mcp-sql:8101,127.0.0.1:8101"
+      COP_INTERNAL_TOKEN: ${COP_INTERNAL_TOKEN:?set COP_INTERNAL_TOKEN (16+ characters) in .env}
+      SQL_API_URL: ${SQL_API_URL:-http://host.docker.internal:8010}
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://127.0.0.1:8101/health', timeout=4)"]
+
+  mcp-docs:
+    <<: *service
+    build:
+      context: .
+      dockerfile: docker/python.Dockerfile
+      args: {PACKAGE: copilot-mcp-docs, MODULE: copilot_mcp_docs}
+    environment:
+      PORT: "8102"
+      MCP_ALLOWED_HOSTS: "mcp-docs:8102,127.0.0.1:8102"
+      COP_INTERNAL_TOKEN: ${COP_INTERNAL_TOKEN:?set COP_INTERNAL_TOKEN (16+ characters) in .env}
+      RAG_API_URL: ${RAG_API_URL:-http://host.docker.internal:8000}
+    healthcheck:
+      <<: *health
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://127.0.0.1:8102/health', timeout=4)"]
+
+  web:
+    <<: *service
+    build:
+      context: .
+      dockerfile: docker/web.Dockerfile
+    depends_on:
+      gateway: {condition: service_healthy}
+    ports: ["127.0.0.1:8081:8080"]
+    healthcheck:
+      <<: *health
+      test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:8080/"]
+
+volumes:
+  copilot-var:
